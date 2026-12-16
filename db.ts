@@ -124,6 +124,7 @@ export function initDB() {
     -- Create performance indexes for real-time tracking lookups
     CREATE INDEX IF NOT EXISTS idx_clicks_offer ON clicks(offer_id);
     CREATE INDEX IF NOT EXISTS idx_clicks_timestamp ON clicks(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_clicks_offer_status_ts ON clicks(offer_id, status, timestamp);
     CREATE INDEX IF NOT EXISTS idx_clicks_ip_offer ON clicks(ip, offer_id);
     CREATE INDEX IF NOT EXISTS idx_conversions_click ON conversions(click_id);
     CREATE INDEX IF NOT EXISTS idx_conversions_offer ON conversions(offer_id);
@@ -508,17 +509,128 @@ export function getRecentLiveClicks(limit = 20): Click[] {
   return rows.map(mapClickRow);
 }
 
-export function getClicksTodayCount(offerId: string): number {
-  const today = new Date().toISOString().split("T")[0];
-  const row = db.prepare("SELECT COUNT(*) as cnt FROM clicks WHERE offer_id = ? AND timestamp LIKE ?")
-    .get(offerId, `${today}%`) as any;
+export const DEFAULT_CAP_TIMEZONE = "Asia/Kolkata";
+
+interface ZonedDateParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+}
+
+/**
+ * Resolves and validates the IANA timezone used for daily/hourly cap resets.
+ * Falls back safely to Asia/Kolkata (or UTC if unavailable) on invalid config.
+ */
+export function resolveCapTimeZone(preferred?: string): string {
+  const candidates = [preferred, process.env.CAP_TIMEZONE, DEFAULT_CAP_TIMEZONE, "UTC"];
+  for (const tz of candidates) {
+    if (!tz || !tz.trim()) continue;
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: tz.trim() });
+      return tz.trim();
+    } catch {
+      // Try next fallback timezone
+    }
+  }
+  return "UTC";
+}
+
+function getZonedDateParts(date: Date, timeZone: string): ZonedDateParts {
+  const formatter = new Intl.DateTimeFormat("en-US", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23"
+  });
+  const parts = formatter.formatToParts(date);
+  const map: Record<string, number> = {};
+  for (const p of parts) {
+    if (p.type !== "literal") {
+      map[p.type] = Number(p.value);
+    }
+  }
+  return {
+    year: map.year,
+    month: map.month,
+    day: map.day,
+    hour: map.hour === 24 ? 0 : map.hour,
+    minute: map.minute,
+    second: map.second
+  };
+}
+
+function zonedPartsAsUtcMs(parts: ZonedDateParts): number {
+  return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second, 0);
+}
+
+/**
+ * Converts a local wall-clock timestamp (HH:00:00.000) in an IANA timezone to its exact UTC Date.
+ */
+function localHourStartToUtc(year: number, month: number, day: number, hour: number, timeZone: string): Date {
+  const utcGuessMs = Date.UTC(year, month - 1, day, hour, 0, 0, 0);
+  const offset1 = zonedPartsAsUtcMs(getZonedDateParts(new Date(utcGuessMs), timeZone)) - utcGuessMs;
+  const candidateMs = utcGuessMs - offset1;
+  // Re-evaluate offset at candidate instant to stay accurate across DST transitions
+  const offset2 = zonedPartsAsUtcMs(getZonedDateParts(new Date(candidateMs), timeZone)) - candidateMs;
+  return new Date(utcGuessMs - offset2);
+}
+
+/**
+ * Returns the [startIso, endIso) UTC range covering the current calendar day in the given timezone.
+ */
+export function getUtcRangeForLocalDay(now: Date = new Date(), timeZone?: string): { startIso: string; endIso: string; timeZone: string } {
+  const tz = resolveCapTimeZone(timeZone);
+  const local = getZonedDateParts(now, tz);
+  const startUtc = localHourStartToUtc(local.year, local.month, local.day, 0, tz);
+  const nextDayUtc = new Date(Date.UTC(local.year, local.month - 1, local.day + 1));
+  const endUtc = localHourStartToUtc(
+    nextDayUtc.getUTCFullYear(),
+    nextDayUtc.getUTCMonth() + 1,
+    nextDayUtc.getUTCDate(),
+    0,
+    tz
+  );
+  return { startIso: startUtc.toISOString(), endIso: endUtc.toISOString(), timeZone: tz };
+}
+
+/**
+ * Returns the [startIso, endIso) UTC range covering the current local hour in the given timezone.
+ */
+export function getUtcRangeForLocalHour(now: Date = new Date(), timeZone?: string): { startIso: string; endIso: string; timeZone: string } {
+  const tz = resolveCapTimeZone(timeZone);
+  const local = getZonedDateParts(now, tz);
+  const startUtc = localHourStartToUtc(local.year, local.month, local.day, local.hour, tz);
+  const nextHourUtc = new Date(Date.UTC(local.year, local.month - 1, local.day, local.hour + 1));
+  const endUtc = localHourStartToUtc(
+    nextHourUtc.getUTCFullYear(),
+    nextHourUtc.getUTCMonth() + 1,
+    nextHourUtc.getUTCDate(),
+    nextHourUtc.getUTCHours(),
+    tz
+  );
+  return { startIso: startUtc.toISOString(), endIso: endUtc.toISOString(), timeZone: tz };
+}
+
+export function getClicksTodayCount(offerId: string, now: Date = new Date(), timeZone?: string): number {
+  const { startIso, endIso } = getUtcRangeForLocalDay(now, timeZone);
+  const row = db.prepare(
+    "SELECT COUNT(*) as cnt FROM clicks WHERE offer_id = ? AND status = 'passed' AND timestamp >= ? AND timestamp < ?"
+  ).get(offerId, startIso, endIso) as any;
   return row ? row.cnt : 0;
 }
 
-export function getClicksHourlyCount(offerId: string): number {
-  const currentHourPrefix = new Date().toISOString().substring(0, 13); // e.g. "2026-07-30T11"
-  const row = db.prepare("SELECT COUNT(*) as cnt FROM clicks WHERE offer_id = ? AND timestamp LIKE ?")
-    .get(offerId, `${currentHourPrefix}%`) as any;
+export function getClicksHourlyCount(offerId: string, now: Date = new Date(), timeZone?: string): number {
+  const { startIso, endIso } = getUtcRangeForLocalHour(now, timeZone);
+  const row = db.prepare(
+    "SELECT COUNT(*) as cnt FROM clicks WHERE offer_id = ? AND status = 'passed' AND timestamp >= ? AND timestamp < ?"
+  ).get(offerId, startIso, endIso) as any;
   return row ? row.cnt : 0;
 }
 
@@ -880,6 +992,11 @@ export function clearAllTelemetryData(): void {
   db.prepare("DELETE FROM clicks").run();
   db.prepare("DELETE FROM conversions").run();
   db.prepare("UPDATE offers SET click_count = 0, total_conversions = 0").run();
+}
+
+// Close SQLite connection cleanly (primarily for tests and graceful shutdown)
+export function closeDB(): void {
+  db.close();
 }
 
 // Initialize SQLite tables and indexes immediately upon import

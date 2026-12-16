@@ -48,6 +48,7 @@ import {
 import { authMiddleware, AuthenticatedRequest, getJwtSecret } from "./authMiddleware";
 import { Offer, Click, Conversion, TrackingDomain, TrackingUrlItem } from "./src/types";
 import { normalizeCountryCode } from "./src/utils/countries";
+import { evaluateTrafficRules } from "./trafficFilter";
 
 const app = express();
 app.set("trust proxy", 1);
@@ -945,63 +946,30 @@ app.post("/api/simulate", (req, res) => {
   const { device, os, browser } = parseUA(clientUA);
   const clientIsp = isp || "Unknown ISP";
 
-  let status: "passed" | "filtered" | "capped" | "blocked" = "passed";
-  let filterReason = "";
   const selectedDest = selectDestinationWithDetails(offer, visitorCountry, device);
   let finalUrl = selectedDest.url;
 
-  const nowIso = new Date().toISOString();
-  const blacklist = getBlacklist();
-
-  if (!getGlobalTrackingState()) {
-    status = "filtered";
-    filterReason = "Global Tracking Suspended";
-  } else if (offer.status !== "active") {
-    status = "filtered";
-    filterReason = "Campaign Paused";
-  } else if (offer.startDate && nowIso < offer.startDate) {
-    status = "filtered";
-    filterReason = `Campaign Schedule Pending (Starts ${offer.startDate})`;
-  } else if (offer.endDate && nowIso > offer.endDate) {
-    status = "filtered";
-    filterReason = `Campaign Schedule Expired (Ended ${offer.endDate})`;
-  } else if (blacklist.includes(clientIp)) {
-    status = "blocked";
-    filterReason = "IP Blacklisted";
-  } else if (offer.blockBots && isBot(clientUA)) {
-    status = "blocked";
-    filterReason = "Bot Signature Detected";
-  } else if (offer.duplicateWindowMinutes && offer.duplicateWindowMinutes > 0 && hasRecentClickFromIp(offer._id, clientIp, offer.duplicateWindowMinutes)) {
-    status = "filtered";
-    filterReason = `Duplicate Click Window Active (${offer.duplicateWindowMinutes} mins)`;
-  } else if (offer.geoTargeting && offer.geoTargeting.length > 0) {
-    const allowedGeos = offer.geoTargeting.map(normalizeCountryCode).filter(Boolean);
-    if (allowedGeos.length > 0 && !allowedGeos.includes(visitorCountry)) {
-      status = "filtered";
-      filterReason = `Country Restricted (Allowed: ${allowedGeos.join(", ")})`;
+  const { status, filterReason } = evaluateTrafficRules(
+    {
+      offer,
+      ip: clientIp,
+      country: visitorCountry,
+      city: clientCity,
+      device,
+      os,
+      browser,
+      isp: clientIsp,
+      userAgent: clientUA
+    },
+    {
+      globalTrackingActive: getGlobalTrackingState(),
+      blacklist: getBlacklist(),
+      isBot,
+      hasRecentClickFromIp,
+      getClicksHourlyCount,
+      getClicksTodayCount
     }
-  } else if (offer.cityTargeting && offer.cityTargeting.length > 0 && !offer.cityTargeting.includes(clientCity.toUpperCase())) {
-    status = "filtered";
-    filterReason = `City Restricted (Allowed: ${offer.cityTargeting.join(", ")})`;
-  } else if (offer.browserTargeting && offer.browserTargeting.length > 0 && !offer.browserTargeting.includes(browser.toUpperCase())) {
-    status = "filtered";
-    filterReason = `Browser Restricted (Allowed: ${offer.browserTargeting.join(", ")})`;
-  } else if (offer.ispTargeting && offer.ispTargeting.length > 0 && !offer.ispTargeting.includes(clientIsp.toUpperCase())) {
-    status = "filtered";
-    filterReason = `ISP Restricted (Allowed: ${offer.ispTargeting.join(", ")})`;
-  } else if (offer.deviceType && offer.deviceType !== "All" && offer.deviceType !== device) {
-    status = "filtered";
-    filterReason = `Device Restricted (Allowed: ${offer.deviceType})`;
-  } else if (offer.osType && offer.osType !== "All" && offer.osType !== os) {
-    status = "filtered";
-    filterReason = `OS Restricted (Allowed: ${offer.osType})`;
-  } else if (offer.hourlyCap && offer.hourlyCap > 0 && getClicksHourlyCount(offer._id) >= offer.hourlyCap) {
-    status = "capped";
-    filterReason = "Hourly Click Cap Reached";
-  } else if (offer.dailyCap && offer.dailyCap > 0 && getClicksTodayCount(offer._id) >= offer.dailyCap) {
-    status = "capped";
-    filterReason = "Daily Click Cap Reached";
-  }
+  );
 
   if (status !== "passed") {
     if (offer.actionOnFilter === "drop") {
@@ -1009,7 +977,7 @@ app.post("/api/simulate", (req, res) => {
     } else if (offer.actionOnFilter === "block") {
       finalUrl = "BLOCK_ACCESS_DENIED";
     } else if (offer.actionOnFilter === "redirect") {
-      finalUrl = offer.fallbackUrl;
+      finalUrl = offer.fallbackUrl || offer.destinationUrl;
     } else if (offer.actionOnFilter === "log") {
       finalUrl = offer.destinationUrl;
     }
@@ -1139,45 +1107,27 @@ const handlePixelTrack = (req: express.Request, res: express.Response) => {
   const { device, os, browser } = parseUA(userAgentStr);
   const clientIsp = String(isp || "Unknown ISP");
 
-  let status: "passed" | "filtered" | "capped" | "blocked" = "passed";
-  let filterReason = "";
-  const nowIso = new Date().toISOString();
-  const blacklist = getBlacklist();
-
-  if (!getGlobalTrackingState()) {
-    status = "filtered"; filterReason = "Global Tracking Suspended";
-  } else if (offer.status !== "active") {
-    status = "filtered"; filterReason = "Campaign Paused";
-  } else if (offer.startDate && nowIso < offer.startDate) {
-    status = "filtered"; filterReason = "Campaign Schedule Pending";
-  } else if (offer.endDate && nowIso > offer.endDate) {
-    status = "filtered"; filterReason = "Campaign Schedule Expired";
-  } else if (blacklist.includes(ipString)) {
-    status = "blocked"; filterReason = "IP Blacklisted";
-  } else if (offer.blockBots && isBot(userAgentStr)) {
-    status = "blocked"; filterReason = "Bot Signature Detected";
-  } else if (offer.duplicateWindowMinutes && offer.duplicateWindowMinutes > 0 && hasRecentClickFromIp(offer._id, ipString, offer.duplicateWindowMinutes)) {
-    status = "filtered"; filterReason = "Duplicate Click Window Active";
-  } else if (offer.geoTargeting && offer.geoTargeting.length > 0) {
-    const allowedGeos = offer.geoTargeting.map(normalizeCountryCode).filter(Boolean);
-    if (allowedGeos.length > 0 && !allowedGeos.includes(visitorCountry)) {
-      status = "filtered"; filterReason = "Geo Restricted";
+  const { status, filterReason } = evaluateTrafficRules(
+    {
+      offer,
+      ip: ipString,
+      country: visitorCountry,
+      city: geo.city,
+      device,
+      os,
+      browser,
+      isp: clientIsp,
+      userAgent: userAgentStr
+    },
+    {
+      globalTrackingActive: getGlobalTrackingState(),
+      blacklist: getBlacklist(),
+      isBot,
+      hasRecentClickFromIp,
+      getClicksHourlyCount,
+      getClicksTodayCount
     }
-  } else if (offer.cityTargeting && offer.cityTargeting.length > 0 && !offer.cityTargeting.includes(geo.city.toUpperCase())) {
-    status = "filtered"; filterReason = "City Restricted";
-  } else if (offer.browserTargeting && offer.browserTargeting.length > 0 && !offer.browserTargeting.includes(browser.toUpperCase())) {
-    status = "filtered"; filterReason = "Browser Restricted";
-  } else if (offer.ispTargeting && offer.ispTargeting.length > 0 && !offer.ispTargeting.includes(clientIsp.toUpperCase())) {
-    status = "filtered"; filterReason = "ISP Restricted";
-  } else if (offer.deviceType && offer.deviceType !== "All" && offer.deviceType !== device) {
-    status = "filtered"; filterReason = "Device Restricted";
-  } else if (offer.osType && offer.osType !== "All" && offer.osType !== os) {
-    status = "filtered"; filterReason = "OS Restricted";
-  } else if (offer.hourlyCap && offer.hourlyCap > 0 && getClicksHourlyCount(offer._id) >= offer.hourlyCap) {
-    status = "capped"; filterReason = "Hourly Click Cap Reached";
-  } else if (offer.dailyCap && offer.dailyCap > 0 && getClicksTodayCount(offer._id) >= offer.dailyCap) {
-    status = "capped"; filterReason = "Daily Click Cap Reached";
-  }
+  );
 
   if (status !== "passed" && offer.actionOnFilter === "drop") return sendPixelResponse();
   if (status === "passed") incrementOfferClickCount(offer._id);
@@ -1232,63 +1182,31 @@ app.get("/track", (req, res) => {
   const { device, os, browser } = parseUA(userAgentStr);
   const clientIsp = "Unknown ISP";
 
-  let status: "passed" | "filtered" | "capped" | "blocked" = "passed";
-  let filterReason = "";
   let finalUrl = selectDestinationUrl(offer, visitorCountry, device);
   const sessionId = "sess-" + Math.random().toString(36).substring(2, 9) + Math.random().toString(36).substring(2, 9);
   const clickId = "click-" + Math.random().toString(36).substring(2, 9) + Math.random().toString(36).substring(2, 9);
-  const nowIso = new Date().toISOString();
-  const blacklist = getBlacklist();
 
-  if (!getGlobalTrackingState()) {
-    status = "filtered";
-    filterReason = "Global Tracking Suspended";
-  } else if (offer.status !== "active") {
-    status = "filtered";
-    filterReason = "Campaign Paused";
-  } else if (offer.startDate && nowIso < offer.startDate) {
-    status = "filtered";
-    filterReason = "Campaign Schedule Pending";
-  } else if (offer.endDate && nowIso > offer.endDate) {
-    status = "filtered";
-    filterReason = "Campaign Schedule Expired";
-  } else if (blacklist.includes(ipString)) {
-    status = "blocked";
-    filterReason = "IP Blacklisted";
-  } else if (offer.blockBots && isBot(userAgentStr)) {
-    status = "blocked";
-    filterReason = "Bot Signature Detected";
-  } else if (offer.duplicateWindowMinutes && offer.duplicateWindowMinutes > 0 && hasRecentClickFromIp(offer._id, ipString, offer.duplicateWindowMinutes)) {
-    status = "filtered";
-    filterReason = "Duplicate Click Window Active";
-  } else if (offer.geoTargeting && offer.geoTargeting.length > 0) {
-    const allowedGeos = offer.geoTargeting.map(normalizeCountryCode).filter(Boolean);
-    if (allowedGeos.length > 0 && !allowedGeos.includes(visitorCountry)) {
-      status = "filtered";
-      filterReason = "Geo Restricted";
+  const { status, filterReason } = evaluateTrafficRules(
+    {
+      offer,
+      ip: ipString,
+      country: visitorCountry,
+      city: geo.city,
+      device,
+      os,
+      browser,
+      isp: clientIsp,
+      userAgent: userAgentStr
+    },
+    {
+      globalTrackingActive: getGlobalTrackingState(),
+      blacklist: getBlacklist(),
+      isBot,
+      hasRecentClickFromIp,
+      getClicksHourlyCount,
+      getClicksTodayCount
     }
-  } else if (offer.cityTargeting && offer.cityTargeting.length > 0 && !offer.cityTargeting.includes(geo.city.toUpperCase())) {
-    status = "filtered";
-    filterReason = "City Restricted";
-  } else if (offer.browserTargeting && offer.browserTargeting.length > 0 && !offer.browserTargeting.includes(browser.toUpperCase())) {
-    status = "filtered";
-    filterReason = "Browser Restricted";
-  } else if (offer.ispTargeting && offer.ispTargeting.length > 0 && !offer.ispTargeting.includes(clientIsp.toUpperCase())) {
-    status = "filtered";
-    filterReason = "ISP Restricted";
-  } else if (offer.deviceType && offer.deviceType !== "All" && offer.deviceType !== device) {
-    status = "filtered";
-    filterReason = "Device Restricted";
-  } else if (offer.osType && offer.osType !== "All" && offer.osType !== os) {
-    status = "filtered";
-    filterReason = "OS Restricted";
-  } else if (offer.hourlyCap && offer.hourlyCap > 0 && getClicksHourlyCount(offer._id) >= offer.hourlyCap) {
-    status = "capped";
-    filterReason = "Hourly Click Cap Reached";
-  } else if (offer.dailyCap && offer.dailyCap > 0 && getClicksTodayCount(offer._id) >= offer.dailyCap) {
-    status = "capped";
-    filterReason = "Daily Click Cap Reached";
-  }
+  );
 
   if (status !== "passed") {
     if (offer.actionOnFilter === "drop") {
@@ -1317,7 +1235,7 @@ app.get("/track", (req, res) => {
       recordClick(clickLog);
       return res.status(403).send("<h1>Access Denied</h1>");
     } else if (offer.actionOnFilter === "redirect") {
-      finalUrl = offer.fallbackUrl;
+      finalUrl = offer.fallbackUrl || offer.destinationUrl;
     } else if (offer.actionOnFilter === "log") {
       finalUrl = offer.destinationUrl;
     }
